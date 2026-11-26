@@ -382,9 +382,25 @@ is for:
 
 - **`--flash-attn`** — Flash Attention 2. Reduces attention VRAM from
   `O(seqlen²)` to `O(seqlen)`, which is the mechanism that speeds up
-  long-context training. Requires `flash-attn` built for ROCm (`pip install
-  flash-attn --no-build-isolation`). Falls back to standard attention with a
-  warning if not installed.
+  long-context training. On ROCm, upstream `flash-attn` does not build: use
+  the ROCm fork ([github.com/ROCm/flash-attention](https://github.com/ROCm/flash-attention))
+  or its wheels. On CUDA, upstream `pip install flash-attn
+  --no-build-isolation` works. Falls back to standard attention with a
+  warning if not installed; the run then prints which attention
+  implementation actually resolved (`attention implementation: ...`).
+- **`--pad-free`** — padding-free flattened batches for `--cpt` runs with
+  FA2 live. Documents are concatenated into one `[1, total]` row with
+  per-document `position_id` resets and **no** `attention_mask`, which is
+  exactly the input transformers' FA2 varlen path needs: it derives
+  `cu_seqlens` from the resets, so every document attends only to itself
+  and no padding token is ever computed. This is what `--pack` wanted to
+  be — `--pack` keeps `[B, T]` rows, which FA2 treats per-row, so
+  documents bleed across boundaries inside each row. `--pad-free`
+  refuses to start unless FA2 resolved live, because sdpa/eager on a
+  flattened row would attend across everything. Document seams are
+  label-masked (`-100` on each document's first token) so no
+  cross-document next-token prediction is trained. The token budget per
+  step is `batch × max-seq-len`, same as the padded equivalent.
 - **`--no-liger`** — Disable Liger Kernel (on by default when installed).
   Liger provides fused RMSNorm + RoPE + SwiGLU + cross-entropy, avoiding the
   full `[B,T,V]` logits materialization (~1GB for a 15B model). This is a

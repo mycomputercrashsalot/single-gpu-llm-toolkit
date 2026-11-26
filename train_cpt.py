@@ -491,6 +491,78 @@ def collate(batch: list[dict], pad_token_id: int, pin_memory: bool = False):
     return result
 
 
+def flatten_pack_collate(examples: list[dict], total_budget: int,
+                         pin_memory: bool = False):
+    """Padding-free flattened batch: concatenate whole documents into ONE
+    [1, total] row with per-document position_id resets and NO attention_mask.
+
+    This is the collate transformers' Flash Attention 2 path is built for:
+    with batch_size == 1 and non-monotonic position_ids, its
+    _is_packed_sequence() check routes every attention layer to
+    flash_attn_varlen_func with cu_seqlens derived from the position_ids
+    resets (prepare_fa_kwargs_from_position_ids), so each document attends
+    only to itself — no cross-document contamination, and zero padding
+    FLOPs. The attention_mask must be absent for that path to engage: the
+    mask-based unpad branch takes precedence and treats the whole row as
+    one sequence.
+
+    FA2 ONLY. sdpa and eager have no varlen path and would attend across
+    the entire flattened row — train_cpt refuses --pad-free unless FA2 is
+    confirmed live, rather than silently corrupting.
+
+    Labels: the first token of every document after the first gets -100,
+    so no cross-document next-token prediction is trained at the seams
+    (the last token of doc A would otherwise be trained to predict the
+    first token of doc B). Documents are never split across batches;
+    a document that does not fit the remaining budget ends the row, so
+    each step wastes at most one average document (<<1% of the budget).
+
+    `total_budget` is the token budget for the row — the natural choice
+    is batch_size * max_seq_len, the same token count the padded
+    equivalent would occupy, so steps stay comparable across modes.
+    Documents longer than the budget are truncated to it (the builder
+    already truncates to max_seq_len, so with budget >= max_seq_len this
+    only bites degenerate budgets).
+    """
+    import torch
+    kwargs = {"pin_memory": True} if pin_memory else {}
+    ids: list[int] = []
+    labels: list[int] = []
+    pos: list[int] = []
+    for ex in examples:
+        n = ex["input_ids"].size(0)
+        if n == 0:
+            continue
+        if ids and len(ids) + n > total_budget:
+            break
+        ex_ids = ex["input_ids"].tolist()
+        ex_labels = ex["labels"].tolist()
+        take = min(n, total_budget - len(ids)) if ids else min(n, total_budget)
+        ids.extend(ex_ids[:take])
+        # -100 at every document seam (not the row start): the seam token
+        # is a new document's first token, predicted from nothing.
+        if labels:
+            labels.append(-100)
+            labels.extend(ex_labels[1:take])
+        else:
+            labels.extend(ex_labels[:take])
+        pos.extend(range(take))
+        if len(ids) >= total_budget:
+            break
+    if not ids:
+        # No usable documents: emit an empty (but correctly shaped) row so
+        # the caller's bookkeeping still works. The training loop re-pulls
+        # (up to 3 times) on a zero-token batch and fails loudly if the
+        # source only ever yields empty rows.
+        z = torch.zeros((1, 0), dtype=torch.long, **kwargs)
+        return {"input_ids": z, "labels": z.clone(), "position_ids": z.clone()}
+    return {
+        "input_ids": torch.tensor([ids], dtype=torch.long, **kwargs),
+        "labels": torch.tensor([labels], dtype=torch.long, **kwargs),
+        "position_ids": torch.tensor([pos], dtype=torch.long, **kwargs),
+    }
+
+
 def pack_examples(examples: list[dict], max_seq_len: int):
     """Pack short examples into sequences up to max_seq_len, reducing padding
     waste vs. naive batch-max padding. Returns a list of packed example dicts.
@@ -507,8 +579,10 @@ def pack_examples(examples: list[dict], max_seq_len: int):
     flash_attn_varlen_func with cu_seqlens, or a [B,T,T] block-diagonal mask.
     This is acceptable for CPT (all text is training data) but is a
     data-quality concern for SFT (distinct conversations bleed into each
-    other). For SFT, prefer not using --pack unless you've verified the
-    cross-contamination is acceptable, or wait for flash_attn varlen support.
+    other). For full document isolation under Flash Attention 2, use
+    --pad-free instead: it emits the flattened [1, total] batches with no
+    attention_mask that transformers' FA2 varlen path requires, so each
+    document attends only to itself.
     """
     import torch
     packed = []
@@ -697,8 +771,10 @@ def _apply_flash_attn(model):
               f"post-load; if loss is NaN, the model may not support it.")
     except ImportError:
         print("[cpt] WARNING: --flash-attn but flash-attn not installed — using "
-              "standard attention. Install with 'pip install flash-attn "
-              "--no-build-isolation' on a ROCm box.", file=sys.stderr)
+              "standard attention. On ROCm, upstream flash-attn does not build: "
+              "use the ROCm fork (github.com/ROCm/flash-attention) or its "
+              "wheels. On CUDA, 'pip install flash-attn --no-build-isolation' "
+              "from upstream works.", file=sys.stderr)
     except Exception as e:
         print(f"[cpt] WARNING: --flash-attn failed ({e}) — using standard "
               f"attention. This can happen if the architecture doesn't support "
@@ -756,7 +832,8 @@ class PrefetchDataLoader:
     """
 
     def __init__(self, data_source, builder, tokenizer, max_seq_len,
-                 pad_token_id, pack, batch_size, prefetch_depth=2):
+                 pad_token_id, pack, batch_size, prefetch_depth=2,
+                 pad_free=False):
         import queue
         import threading
         self._queue = queue.Queue(maxsize=prefetch_depth)
@@ -764,11 +841,11 @@ class PrefetchDataLoader:
         self._thread = threading.Thread(
             target=self._worker, daemon=True,
             args=(data_source, builder, tokenizer, max_seq_len,
-                  pad_token_id, pack, batch_size))
+                  pad_token_id, pack, batch_size, pad_free))
         self._thread.start()
 
     def _worker(self, data_source, builder, tokenizer, max_seq_len,
-                pad_token_id, pack, batch_size):
+                pad_token_id, pack, batch_size, pad_free=False):
         import random as _random
         rng = _random.Random()  # thread-local RNG; the main loop's rng is separate
         while not self._stop.is_set():
@@ -784,9 +861,12 @@ class PrefetchDataLoader:
                     batch_rows = [next(data_source) for _ in range(batch_size)]
 
                 examples = [builder(r, tokenizer, max_seq_len) for r in batch_rows]
-                if pack:
-                    examples = pack_examples(examples, max_seq_len)
-                batch = collate(examples, pad_token_id)
+                if pad_free:
+                    batch = flatten_pack_collate(examples, batch_size * max_seq_len)
+                else:
+                    if pack:
+                        examples = pack_examples(examples, max_seq_len)
+                    batch = collate(examples, pad_token_id)
                 self._queue.put(batch)
             except StopIteration:
                 break
@@ -1417,6 +1497,15 @@ def main():
                          "step_ms, peak_vram_gb, achieved_tflops. Zero-dependency "
                          "(no tensorboard needed) — greppable, scriptable, feeds "
                          "into any dashboard. Composes with --tb.")
+    ap.add_argument("--pad-free", action="store_true", default=False,
+                    help="Padding-free flattened batches: documents are "
+                         "concatenated into one [1, total] row with per-doc "
+                         "position_id resets and no attention_mask, so FA2's "
+                         "varlen path isolates documents AND drops all padding "
+                         "FLOPs. Requires --flash-attn (refuses otherwise: sdpa/"
+                         "eager would attend across the whole row). Implies the "
+                         "greedy first-fit packing of --pack; --pad-free wins "
+                         "when both are given.")
     ap.add_argument("--pack", action="store_true", default=False,
                     help="Pack short examples into sequences up to --max-seq-len instead "
                          "of padding to batch-max. Reduces padding waste; off by default.")
@@ -1913,6 +2002,28 @@ def main():
         model = _apply_fp8(model)
     if args.flash_attn:
         _apply_flash_attn(model)
+    # Attention visibility: print what is actually live after every switch
+    # and fallback, so "which attention kernel is this run using" is one
+    # grep away instead of an inference from flags that may have silently
+    # fallen back. Unwrap DDP/FSDP to reach the config the model was
+    # loaded with (the wrappers don't change it).
+    _cfg_model = model.module if hasattr(model, "module") else model
+    _attn_impl = getattr(_cfg_model.config, "_attn_implementation", None)
+    print(f"[cpt] attention implementation: {_attn_impl}")
+    # --pad-free correctness gate: flattened batches have no attention_mask,
+    # so ONLY FA2's varlen path (cu_seqlens from position_ids resets) can
+    # keep documents isolated. sdpa/eager would attend across the entire
+    # flattened row -- silently wrong results. Refuse instead.
+    if args.pad_free and _attn_impl != "flash_attention_2":
+        print("[cpt] ERROR: --pad-free requires Flash Attention 2 (live, not "
+              "just requested) — the resolved attention implementation is "
+              f"'{_attn_impl}'. Without FA2's varlen path, flattened batches "
+              "attend across document boundaries and train on wrong results. "
+              "Install flash-attn (ROCm: the ROCm fork at "
+              "github.com/ROCm/flash-attention; CUDA: upstream) and pass "
+              "--flash-attn, or drop --pad-free.",
+              file=sys.stderr)
+        sys.exit(2)
     if getattr(args, "fused_ce", False):
         try:
             from liger_kernel.transformers import apply_liger_kernel_to_gemma
@@ -2046,7 +2157,7 @@ def main():
     # before wrap means the compiled graph is discarded by FSDP's param
     # flattening, making --compile --fsdp a near-no-op.
     if args.compile:
-        compile_dynamic = not args.pack
+        compile_dynamic = not (args.pack or args.pad_free)
         model = _apply_compile(model, mode=args.compile_mode, dynamic=compile_dynamic)
 
     # For DDP, use the underlying model's parameters (DDP wraps but doesn't
@@ -2226,7 +2337,7 @@ def main():
         prefetcher = PrefetchDataLoader(
             stream_gen, builder, tokenizer, args.max_seq_len,
             tokenizer.pad_token_id, args.pack, args.batch,
-            prefetch_depth=args.prefetch)
+            prefetch_depth=args.prefetch, pad_free=args.pad_free)
         print(f"[cpt] data prefetch enabled (depth={args.prefetch}) — tokenization "
               f"runs on a background thread, overlapping with GPU compute")
     elif args.prefetch > 0 and 'rows' in dir() and rows:
@@ -2234,7 +2345,7 @@ def main():
         prefetcher = PrefetchDataLoader(
             rows, builder, tokenizer, args.max_seq_len,
             tokenizer.pad_token_id, args.pack, args.batch,
-            prefetch_depth=args.prefetch)
+            prefetch_depth=args.prefetch, pad_free=args.pad_free)
         print(f"[cpt] data prefetch enabled (depth={args.prefetch}) — tokenization "
               f"runs on a background thread, overlapping with GPU compute")
 
@@ -2343,12 +2454,54 @@ def main():
                         bucket = _buckets[rng.randrange(len(_buckets))]
                         examples = [tokenized[bucket[rng.randrange(len(bucket))]]
                                     for _ in range(args.batch)]
-                    if args.pack:
-                        examples = pack_examples(examples, args.max_seq_len)
                     # pin_memory=True on GPU (enables async H2D via non_blocking below);
                     # False on CPU (pin_memory on CPU device raises).
                     _pin = torch.cuda.is_available()
-                    batch = collate(examples, tokenizer.pad_token_id, pin_memory=_pin)
+                    if args.pad_free:
+                        batch = flatten_pack_collate(
+                            examples, args.batch * args.max_seq_len, pin_memory=_pin)
+                    else:
+                        if args.pack:
+                            examples = pack_examples(examples, args.max_seq_len)
+                        batch = collate(examples, tokenizer.pad_token_id, pin_memory=_pin)
+                # A zero-token batch (every pulled row was empty/filtered —
+                # only --pad-free can emit one) must not reach model(): an
+                # empty [1, 0] input crashes or garbage-losses the forward.
+                # Re-pull instead of burning the iteration on it; a data
+                # source that only ever yields empty rows fails loudly below
+                # rather than looping forever.
+                _empty_pulls = 0
+                while batch["input_ids"].numel() == 0 and _empty_pulls < 3:
+                    _empty_pulls += 1
+                    if prefetcher is not None:
+                        batch = prefetcher.get()
+                        if batch is None:
+                            raise RuntimeError(
+                                "data prefetcher stopped unexpectedly (check for a "
+                                "bad row in the data source — the prefetcher logs "
+                                "the error)")
+                    else:
+                        if stream_gen is not None:
+                            batch_rows = [next(stream_gen) for _ in range(args.batch)]
+                        else:
+                            bucket = _buckets[rng.randrange(len(_buckets))]
+                            batch_rows = [tokenized[bucket[rng.randrange(len(bucket))]]
+                                          for _ in range(args.batch)]
+                        examples = [builder(r, tokenizer, args.max_seq_len)
+                                    for r in batch_rows]
+                        _pin = torch.cuda.is_available()
+                        if args.pad_free:
+                            batch = flatten_pack_collate(
+                                examples, args.batch * args.max_seq_len, pin_memory=_pin)
+                        else:
+                            if args.pack:
+                                examples = pack_examples(examples, args.max_seq_len)
+                            batch = collate(examples, tokenizer.pad_token_id,
+                                            pin_memory=_pin)
+                if batch["input_ids"].numel() == 0:
+                    raise RuntimeError(
+                        "data source yielded only empty examples on 4 consecutive "
+                        "pulls — check the data filters/builder")
                 # non_blocking=True overlaps the CPU->GPU copy with the previous step's
                 # compute (only effective with pinned memory + a GPU; harmless otherwise,
                 # which is why the prefetcher path can share this line).

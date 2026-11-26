@@ -3123,3 +3123,178 @@ def test_build_gen_kwargs_static_cache_flag():
     kw = build_gen_kwargs("ids", "mask", 10, 0.7, 0.9, 1.0, 0, 1, FakeStreamer(),
                           static_cache=False)
     assert "cache_implementation" not in kw
+
+
+# ── flatten_pack_collate (--pad-free) ───────────────────────────────────────
+
+def test_flatten_pack_collate_basic_shape_and_keys():
+    """One [1, total] row, position_ids reset per doc, NO attention_mask
+    (its presence would route FA2 away from the varlen path)."""
+    import torch
+    from train_cpt import flatten_pack_collate
+    examples = [
+        {"input_ids": torch.tensor([1, 2, 3]), "labels": torch.tensor([1, 2, 3])},
+        {"input_ids": torch.tensor([4, 5]), "labels": torch.tensor([4, 5])},
+        {"input_ids": torch.tensor([6, 7, 8, 9]), "labels": torch.tensor([6, 7, 8, 9])},
+    ]
+    batch = flatten_pack_collate(examples, total_budget=100)
+    assert batch["input_ids"].shape == (1, 9)
+    assert batch["input_ids"].tolist() == [[1, 2, 3, 4, 5, 6, 7, 8, 9]]
+    assert "attention_mask" not in batch, \
+        "attention_mask must be absent: it takes precedence over the " \
+        "position_ids varlen path in FA2 and would re-merge documents"
+    assert batch["position_ids"].tolist() == [[0, 1, 2, 0, 1, 0, 1, 2, 3]]
+
+
+def test_flatten_pack_collate_masks_doc_seam_labels():
+    """The first token of every document after the first gets label -100, so
+    the last token of doc A is never trained to predict doc B's first
+    token. The row's own first token keeps its label (predicted from
+    nothing, same as an unpadded row start)."""
+    import torch
+    from train_cpt import flatten_pack_collate
+    examples = [
+        {"input_ids": torch.tensor([1, 2, 3]), "labels": torch.tensor([10, 20, 30])},
+        {"input_ids": torch.tensor([4, 5]), "labels": torch.tensor([40, 50])},
+    ]
+    batch = flatten_pack_collate(examples, total_budget=100)
+    # seam token (doc B's first, id 4) masked; everything else preserved
+    assert batch["labels"].tolist() == [[10, 20, 30, -100, 50]]
+
+
+def test_flatten_pack_collate_respects_budget_whole_docs_only():
+    """A document that does not fit the remaining budget ends the row
+    (documents are never split). Nothing exceeds the budget."""
+    import torch
+    from train_cpt import flatten_pack_collate
+    examples = [
+        {"input_ids": torch.tensor([1, 2, 3]), "labels": torch.tensor([1, 2, 3])},
+        {"input_ids": torch.tensor([4, 5, 6]), "labels": torch.tensor([4, 5, 6])},
+        {"input_ids": torch.tensor([7, 8]), "labels": torch.tensor([7, 8])},
+    ]
+    # budget 5: doc1 (3) fits, doc2 (3) does not (3+3 > 5) -> row ends at 3
+    batch = flatten_pack_collate(examples, total_budget=5)
+    assert batch["input_ids"].tolist() == [[1, 2, 3]]
+    assert batch["labels"].tolist() == [[1, 2, 3]]
+
+
+def test_flatten_pack_collate_truncates_oversized_single_doc():
+    """A document longer than the whole budget is truncated to it (the
+    builder normally truncates to max_seq_len first; this covers
+    degenerate budgets)."""
+    import torch
+    from train_cpt import flatten_pack_collate
+    examples = [
+        {"input_ids": torch.tensor(list(range(10))), "labels": torch.tensor(list(range(10)))},
+    ]
+    batch = flatten_pack_collate(examples, total_budget=4)
+    assert batch["input_ids"].tolist() == [[0, 1, 2, 3]]
+    assert batch["position_ids"].tolist() == [[0, 1, 2, 3]]
+
+
+def test_flatten_pack_collate_single_doc_no_seam_mask():
+    """A single document is a plain [1, n] causal row: no seam masking, no
+    position resets. FA2's _is_packed_sequence sees monotonic position_ids
+    and takes the plain causal path — correct either way."""
+    import torch
+    from train_cpt import flatten_pack_collate
+    examples = [
+        {"input_ids": torch.tensor([5, 6, 7]), "labels": torch.tensor([5, 6, 7])},
+    ]
+    batch = flatten_pack_collate(examples, total_budget=100)
+    assert batch["input_ids"].tolist() == [[5, 6, 7]]
+    assert batch["labels"].tolist() == [[5, 6, 7]]
+    assert batch["position_ids"].tolist() == [[0, 1, 2]]
+
+
+def test_flatten_pack_collate_empty_examples():
+    """No usable documents -> correctly shaped empty row, so the caller's
+    .to(device) and numel() bookkeeping still work."""
+    import torch
+    from train_cpt import flatten_pack_collate
+    batch = flatten_pack_collate([], total_budget=100)
+    assert batch["input_ids"].shape == (1, 0)
+    assert batch["labels"].shape == (1, 0)
+    assert "attention_mask" not in batch
+
+
+def test_flatten_pack_collate_skips_empty_docs():
+    """Zero-length documents contribute nothing and mask no seams."""
+    import torch
+    from train_cpt import flatten_pack_collate
+    examples = [
+        {"input_ids": torch.tensor([], dtype=torch.long),
+         "labels": torch.tensor([], dtype=torch.long)},
+        {"input_ids": torch.tensor([1, 2]), "labels": torch.tensor([1, 2])},
+    ]
+    batch = flatten_pack_collate(examples, total_budget=100)
+    assert batch["input_ids"].tolist() == [[1, 2]]
+    assert batch["labels"].tolist() == [[1, 2]]
+
+
+def test_flatten_pack_collate_fa2_matches_unpacked_losses():
+    """End-to-end doc-isolation check under Flash Attention 2.
+
+    The flattened packed loss over documents A,B must equal the token-
+    weighted mean of the losses of A and B run as separate [1, len] rows.
+    If documents attend across the flattened seam (the failure mode when
+    attention_mask routing or position_ids resets are wrong), the losses
+    diverge far beyond float noise.
+
+    Requires a CUDA-class GPU with flash-attn installed and a small FA2-
+    capable causal LM (Llama/Qwen/Gemma architecture); skipped otherwise.
+    On ROCm use the ROCm flash-attention fork. This is the test that
+    proves --pad-free trains on the same objective as unpacked training.
+    """
+    import pytest
+    import torch
+    try:
+        import flash_attn  # noqa: F401
+        if not torch.cuda.is_available():
+            pytest.skip("FA2 equivalence test needs a GPU with flash-attn")
+    except ImportError:
+        pytest.skip("flash-attn not installed (ROCm: ROCm fork; CUDA: upstream)")
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from train_cpt import flatten_pack_collate
+
+    model_id = "Qwen/Qwen2.5-0.5B"  # small, FA2-capable, widely mirrored
+    tok = AutoTokenizer.from_pretrained(model_id)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id, torch_dtype=torch.bfloat16,
+        attn_implementation="flash_attention_2").cuda().eval()
+
+    docs = [
+        "The quick brown fox jumps over the lazy dog near the river bank at dawn.",
+        "Defective neurons in the hippocampus impair spatial memory formation in mice.",
+        "SELECT count(*) FROM orders WHERE status = 'shipped' AND total > 100;",
+    ]
+    examples = []
+    for d in docs:
+        ids = tok(d, return_tensors=None)["input_ids"]
+        examples.append({"input_ids": torch.tensor(ids), "labels": torch.tensor(ids)})
+
+    # Per-document losses (each doc alone, plain causal row).
+    per_doc = []
+    with torch.inference_mode():
+        for ex in examples:
+            row = {k: v.unsqueeze(0).cuda() for k, v in ex.items()}
+            per_doc.append(model(**row).loss.item())
+
+    # Flattened packed loss.
+    batch = flatten_pack_collate(examples, total_budget=4096)
+    batch = {k: v.cuda() for k, v in batch.items()}
+    with torch.inference_mode():
+        packed_loss = model(**batch).loss.item()
+
+    # Token-weighted mean of per-doc losses (seam tokens are excluded from
+    # the packed loss, so exclude them here too: the first token of each
+    # doc after the first is masked -100 in the packed labels).
+    total, weight = 0.0, 0
+    for i, (ex, l) in enumerate(zip(examples, per_doc)):
+        n = ex["input_ids"].numel() - (1 if i > 0 else 0)  # seam exclusion
+        total += l * n
+        weight += n
+    expected = total / weight
+    assert abs(packed_loss - expected) < 5e-3, \
+        f"packed loss {packed_loss} != unpacked {expected}: documents are " \
+        f"attending across the flattened seam"
