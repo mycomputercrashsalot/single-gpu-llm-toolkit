@@ -10,12 +10,13 @@ training log at the time, or explicitly marked as an estimate.
 - **Model**: ~4B params (Gemma-4 E4B architecture), continuing from a vocab-pruned,
   previously-CPT'd checkpoint.
 - **Hardware**: 1x AMD Instinct MI300X (192GB HBM3), rented cloud instance, ROCm PyTorch.
-- **Training script**: `train_cpt.py`-equivalent in this repo (`train_cpt.py --cpt`
-  in the source project) — raw-text continued-pretraining, no prompt masking.
-- **Data**: 1,586,966 rows, a quality-filtered and category-balanced curated mix (recipe private)
+- **Training script**: `train_cpt.py` in this repo (`--cpt`) — raw-text
+  continued-pretraining, no prompt masking.
+- **Data**: 1,586,966 rows, a quality-filtered and category-balanced curated mix.
+  The exact mix recipe is private and is not part of this repository.
 - **Command**:
   ```
-  python3 train_cpt.py --model <prev_checkpoint> --data <data_dir> --save <out_dir> \
+  python3 train_cpt.py --model <prev_checkpoint> --cpt-cache <data_dir> --save <out_dir> \
     --cpt --batch 16 --iters 3000 --lr 5e-6 --checkpoint-every 200 --async-checkpoint
   ```
 
@@ -99,4 +100,4 @@ same technique is what confirmed the final result documented here.
 
 ---
 
-The tooling used is this repository. 
+The tooling used is this repository. The dataset itself is private.
