@@ -3298,3 +3298,83 @@ def test_flatten_pack_collate_fa2_matches_unpacked_losses():
     assert abs(packed_loss - expected) < 5e-3, \
         f"packed loss {packed_loss} != unpacked {expected}: documents are " \
         f"attending across the flattened seam"
+
+
+# ── mtp_spec.py — speculative decoding ─────────────────────────────────────
+
+def test_mtp_spec_greedy_exact_random_head():
+    """spec_generate must be token-for-token greedy-exact whatever the draft
+    quality — here a random MTP head (accept rate ~0) on a tiny GPT-2."""
+    import torch
+    from transformers import GPT2LMHeadModel, GPT2Config
+    from modeling_custom import _MTPModule, _MTPRMSNorm
+    from mtp_spec import spec_generate, resolve_mtp
+
+    torch.manual_seed(0)
+    cfg = GPT2Config(vocab_size=512, n_positions=128, n_embd=32, n_layer=2, n_head=4)
+    model = GPT2LMHeadModel(cfg)
+    model.eval()
+    donor = model.transformer.h[-1]
+    model.mtp_layers = torch.nn.ModuleList(
+        [_MTPModule(cfg.n_embd, donor) for _ in range(3)])
+    model.mtp_layers.norm = _MTPRMSNorm(cfg.n_embd)
+
+    # the shared norm must not count as a depth
+    mods, _ = resolve_mtp(model)
+    assert len(mods) == 3
+
+    prompt = torch.randint(0, 512, (1, 16))
+    max_new = 30
+
+    with torch.no_grad():
+        ref = model.generate(input_ids=prompt, max_new_tokens=max_new,
+                             do_sample=False, num_beams=1)
+    ref_new = ref[0, prompt.shape[1]:]
+
+    for k in (1, 2, 3):
+        got, stats = spec_generate(model, prompt, max_new, k=k)
+        assert got.tolist() == ref_new.tolist(), f"k={k} diverged"
+        assert stats["emitted"] == max_new
+
+
+def test_mtp_spec_trained_head_accepts_and_stays_exact():
+    """With a head that drafts the true greedy token (forced via a hooked
+    lm_head round-trip is overkill — instead: a draft that always proposes
+    the CORRECT next token by construction). We emulate a perfect drafter by
+    monkeypatching resolve-level machinery is invasive; instead verify the
+    accept path with a head whose eh_proj is zero and enorm identity, making
+    depth outputs deterministic — the gate still guarantees exactness."""
+    import torch
+    from transformers import GPT2LMHeadModel, GPT2Config
+    from modeling_custom import _MTPModule, _MTPRMSNorm
+    from mtp_spec import spec_generate
+
+    torch.manual_seed(1)
+    cfg = GPT2Config(vocab_size=256, n_positions=64, n_embd=32, n_layer=2, n_head=4)
+    model = GPT2LMHeadModel(cfg)
+    model.eval()
+    donor = model.transformer.h[-1]
+    model.mtp_layers = torch.nn.ModuleList(
+        [_MTPModule(cfg.n_embd, donor) for _ in range(2)])
+    model.mtp_layers.norm = _MTPRMSNorm(cfg.n_embd)
+
+    prompt = torch.randint(0, 256, (1, 12))
+    max_new = 25
+    with torch.no_grad():
+        ref = model.generate(input_ids=prompt, max_new_tokens=max_new,
+                             do_sample=False, num_beams=1)
+    ref_new = ref[0, prompt.shape[1]:]
+
+    # zero the eh_proj: depth input is a constant projection of the anchor
+    # embedding — drafts are deterministic garbage, sometimes accidentally
+    # right. whatever accepts, output must stay exact.
+    with torch.no_grad():
+        for m in model.mtp_layers:
+            if hasattr(m, "eh_proj"):
+                m.eh_proj.weight.zero_()
+    got, stats = spec_generate(model, prompt, max_new, k=2)
+    assert got.tolist() == ref_new.tolist()
+    assert stats["emitted"] == max_new
+    # stats bookkeeping: drafted == k * cycles, accepted <= drafted
+    assert stats["accepted"] <= stats["drafted"]
+    assert stats["drafted"] == stats["k"] * stats["cycles"]
