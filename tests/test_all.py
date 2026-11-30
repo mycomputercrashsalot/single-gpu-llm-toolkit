@@ -3378,3 +3378,59 @@ def test_mtp_spec_trained_head_accepts_and_stays_exact():
     # stats bookkeeping: drafted == k * cycles, accepted <= drafted
     assert stats["accepted"] <= stats["drafted"]
     assert stats["drafted"] == stats["k"] * stats["cycles"]
+
+
+def test_mtp_spec_stream_matches_full_decode():
+    """The streaming generator must concatenate to the full decode of
+    spec_generate's output — cycle-by-cycle decoding with the multi-byte
+    holdback may re-decode, but the visible pieces must reassemble."""
+    import torch
+    from transformers import GPT2LMHeadModel, GPT2Config
+    from modeling_custom import _MTPModule, _MTPRMSNorm
+    from mtp_spec import spec_generate, spec_generate_stream
+
+    torch.manual_seed(2)
+    cfg = GPT2Config(vocab_size=512, n_positions=128, n_embd=32, n_layer=2, n_head=4)
+    model = GPT2LMHeadModel(cfg)
+    model.eval()
+    donor = model.transformer.h[-1]
+    model.mtp_layers = torch.nn.ModuleList(
+        [_MTPModule(cfg.n_embd, donor) for _ in range(2)])
+    model.mtp_layers.norm = _MTPRMSNorm(cfg.n_embd)
+
+    prompt = torch.randint(0, 512, (1, 10))
+    max_new = 20
+
+    ids, _ = spec_generate(model, prompt, max_new, k=2)
+    full = model.tokenizer if False else None  # no tokenizer on raw model
+    # use a stub tokenizer interface: decode maps ids to distinct chars
+    class _StubTok:
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(chr(97 + (i % 26)) for i in ids)
+    pieces = list(spec_generate_stream(model, _StubTok(), prompt, max_new, k=2))
+    assert "".join(pieces) == _StubTok().decode(ids.tolist())
+
+
+def test_mtp_spec_cycles_sum_equals_spec_generate():
+    """The per-cycle generator must produce exactly spec_generate's tokens."""
+    import torch
+    from transformers import GPT2LMHeadModel, GPT2Config
+    from modeling_custom import _MTPModule, _MTPRMSNorm
+    from mtp_spec import spec_generate, spec_generate_cycles
+
+    torch.manual_seed(3)
+    cfg = GPT2Config(vocab_size=512, n_positions=128, n_embd=32, n_layer=2, n_head=4)
+    model = GPT2LMHeadModel(cfg)
+    model.eval()
+    donor = model.transformer.h[-1]
+    model.mtp_layers = torch.nn.ModuleList(
+        [_MTPModule(cfg.n_embd, donor) for _ in range(3)])
+    model.mtp_layers.norm = _MTPRMSNorm(cfg.n_embd)
+
+    prompt = torch.randint(0, 512, (1, 12))
+    ids, _ = spec_generate(model, prompt, 25, k=3)
+    collected, stats = [], None
+    for emitted, stats in spec_generate_cycles(model, prompt, 25, k=3):
+        collected.extend(emitted)
+    assert collected[:25] == ids.tolist()
+    assert stats["emitted"] >= 25

@@ -56,6 +56,16 @@ def build_gen_kwargs(input_ids, attention_mask, max_new_tokens: int,
     return kwargs
 
 
+def _spec_stream(model, tokenizer, prompt: str, max_new_tokens: int, device):
+    """--speculative path: mtp_spec's verify-gated loop, streamed."""
+    from mtp_spec import spec_generate_stream
+    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    for piece in spec_generate_stream(model, tokenizer, inputs["input_ids"],
+                                      max_new_tokens):
+        print(piece, end="", flush=True)
+    print()
+
+
 def stream_generate(model, tokenizer, prompt: str, max_new_tokens: int,
                     temperature: float, top_p: float, repetition_penalty: float,
                     device, static_cache: bool = False,
@@ -218,28 +228,20 @@ def _load_model_and_tokenizer(args, dev):
         except Exception as e:
             log(f"WARNING: compile failed ({e}), using eager")
 
-    # Speculative decoding via MTP head: HF's generate() expects a SEPARATE
-    # assistant_model (a standalone nn.Module with its own forward + lm_head).
-    # The repo's MTP head is model.model.mtp_layers — it's not standalone,
-    # it shares the base model's embed_tokens + lm_head. Wiring it as a draft
-    # model requires building a wrapper that calls the MTP depth's forward
-    # with the base model's hidden states — a non-trivial integration that
-    # can't be verified without real hardware + a trained MTP checkpoint.
-    #
-    # Rather than ship a broken `model.config.assistant_model = model` (which
-    # either crashes or is a silent no-op), we gate this behind a clear
-    # "not yet implemented" message. The --speculative flag stays so users
-    # know the feature is planned, but it doesn't pretend to work.
+    # Speculative decoding via MTP head: implemented in mtp_spec.py. The
+    # chain drafts from the trunk's hidden state directly (no separate
+    # assistant_model — HF generate()'s interface doesn't fit a head that
+    # shares the base model's embed_tokens + lm_head, so this is a custom
+    # verify-gated loop). Greedy-exact by construction; the flag is a
+    # graceful no-op without an MTP head.
     if getattr(args, "speculative", False):
-        mtp = getattr(getattr(model, "model", model), "mtp_layers", None)
-        if mtp is not None:
-            log("NOTE: --speculative requested, model has MTP head, but the "
-                "draft-model wrapper is not yet implemented (HF generate() "
-                "needs a separate assistant_model module, not model itself). "
-                "Using standard decoding. This is a known gap.")
+        from mtp_spec import resolve_mtp
+        if resolve_mtp(model)[0] is not None:
+            log("--speculative active: mtp head drafts, one trunk forward "
+                "verifies (greedy-exact, accept rate prints at the end)")
         else:
             log("WARNING: --speculative set but model has no MTP head "
-                "(model.model.mtp_layers) — using standard decoding")
+                "(model.mtp_layers) — using standard decoding")
 
     model.config.use_cache = True
     model.eval()
@@ -411,6 +413,11 @@ def main():
                        args.max_new_tokens, args.temperature, args.top_p,
                        args.repetition_penalty, dev.torch_device, prompts)
     else:
+        spec_active = False
+        if getattr(args, "speculative", False):
+            from mtp_spec import resolve_mtp
+            spec_active = resolve_mtp(model)[0] is not None
+
         log("interactive mode — type prompts (Ctrl+D or empty line to exit)")
         while True:
             try:
@@ -423,10 +430,14 @@ def main():
             full_prompt = prefix + prompt
             print("[response] ", end="", flush=True)
             try:
-                stream_generate(model, tokenizer, full_prompt, args.max_new_tokens,
-                                args.temperature, args.top_p, args.repetition_penalty,
-                                dev.torch_device, static_cache=use_static_cache,
-                                assistant_model=assistant_model)
+                if spec_active:
+                    _spec_stream(model, tokenizer, full_prompt,
+                                 args.max_new_tokens, dev.torch_device)
+                else:
+                    stream_generate(model, tokenizer, full_prompt, args.max_new_tokens,
+                                    args.temperature, args.top_p, args.repetition_penalty,
+                                    dev.torch_device, static_cache=use_static_cache,
+                                    assistant_model=assistant_model)
             except KeyboardInterrupt:
                 print("\n[generate] interrupted, back to prompt.")
             print()

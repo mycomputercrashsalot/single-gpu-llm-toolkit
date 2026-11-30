@@ -316,6 +316,24 @@ def format_sse_stream(text_chunks, params, prompt_tokens=0,
 # These are the real implementations; the FastAPI app calls them through the
 # ServerState so the self-test can swap in fakes.
 # ---------------------------------------------------------------------------
+def spec_generate_stream_wrapper(model, tokenizer, prompt, params, device):
+    """real_generate_stream's contract with speculative decoding underneath.
+
+    Used when the server runs --mtp-spec against a checkpoint that carries
+    an MTP head (mtp_head.py-built). Falls back to the plain path — same
+    behavior, just no speedup — when the model has no head, so a flag
+    against the wrong checkpoint degrades instead of erroring mid-request.
+    """
+    from mtp_spec import resolve_mtp, spec_generate_stream
+    if resolve_mtp(model)[0] is None:
+        yield from real_generate_stream(model, tokenizer, prompt, params, device)
+        return
+    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    yield from spec_generate_stream(
+        model, tokenizer, inputs["input_ids"],
+        params["max_new_tokens"], k=params.get("mtp_k"))
+
+
 def real_generate_stream(model, tokenizer, prompt, params, device):
     """Yield decoded text fragments for one streamed completion.
 
@@ -677,6 +695,11 @@ def main():
     ap.add_argument("--dtype", default="bf16",
                     choices=["fp32", "fp16", "bf16", "fp8"])
     ap.add_argument("--compile", action="store_true", default=False)
+    ap.add_argument("--mtp-spec", action="store_true", default=False,
+                    help="serve with speculative decoding off the model's own "
+                         "MTP head (needs a checkpoint built by mtp_head.py). "
+                         "Falls back to plain generation if the model has no "
+                         "head. Greedy output is identical either way.")
     ap.add_argument("--compile-mode", default="max-autotune",
                     choices=["default", "reduce-overhead", "max-autotune"])
     ap.add_argument("--engine", default="hf",
@@ -731,9 +754,19 @@ def main():
     else:
         # HF engine: transformers model.generate() (default).
         model, tokenizer = load_model_and_tokenizer(args, dev)
+        gen_fn = None
+        if args.mtp_spec:
+            from mtp_spec import resolve_mtp
+            if resolve_mtp(model)[0] is not None:
+                gen_fn = spec_generate_stream_wrapper
+                log("mtp speculative decoding active (greedy-exact)")
+            else:
+                log("WARNING: --mtp-spec but this model has no mtp_layers — "
+                    "serving with plain generation")
         state = ServerState(
             model=model, tokenizer=tokenizer, device=dev.torch_device,
             model_id=args.model,
+            generate_stream_fn=gen_fn,
         )
         state.is_vllm = False
     app = build_app(state)
