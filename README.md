@@ -626,6 +626,27 @@ python3 benchmark.py --model ./checkpoints/base_expanded_15b --gen \
     --gen-prompt-len 2048 --gen-len 256
 ```
 
+## `mem_autotune.py` — pick the freeze/checkpoint/batch config for you
+
+`benchmark.py` measures configs you name; this one finds them. give it the
+model and a vram budget, and it searches (freeze-window × gradient
+checkpointing × batch) for the highest-throughput training config that
+fits — an exponential batch probe with binary-search refinement per config,
+OOM-caught and pruned, results ranked with the best marked:
+
+```
+python3 mem_autotune.py --model ./checkpoints/base_expanded_15b \
+    --budget-gb 70 --seqlen 2048 --dtype bf16 \
+    --freeze-windows "0.3,0.5,0.7,1.0" --ckpt "0,1"
+```
+
+freeze fractions follow `train_cpt.py`'s window semantics (the LAST fraction
+of decoder layers trains; embeddings and lm head stay frozen). the search
+core is device-agnostic and unit-tested (`--selftest` drives it with a
+synthetic measurer — no model or gpu needed); the real measurer uses the
+trainer's own step loop and optimizer path. memory accounting is exact on
+cuda/rocm; mps/cpu results are best-effort (no allocator peak api).
+
 ## `generate.py` — streaming inference from a trained checkpoint
 
 training produces a checkpoint; this is what actually talks to it. it loads
