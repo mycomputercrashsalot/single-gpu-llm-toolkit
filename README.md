@@ -647,6 +647,23 @@ synthetic measurer — no model or gpu needed); the real measurer uses the
 trainer's own step loop and optimizer path. memory accounting is exact on
 cuda/rocm; mps/cpu results are best-effort (no allocator peak api).
 
+### `--dry-run` — predict before you run
+
+an analytical memory model (weights + grads + optimizer state + activations,
+derived from the model config) ranks every freeze/checkpoint/batch config
+**without loading the model or touching a gpu**:
+
+```
+python3 mem_autotune.py --model ./checkpoints/base_expanded_15b \
+    --budget-gb 70 --dry-run --freeze-windows "0.3,0.5,0.7,1.0"
+```
+
+pass `--calibrate-gb <a real measured peak from a prior run>` and the
+activation term gets fitted to your actual card, turning the prediction
+from a ranking into a number you can trust. the model is hand-pinned in
+the selftest (7B bf16: 13.0 weights + 13.0 grads + 13.0 optim + activations
+≈ 44 GB at batch 1 / seqlen 2048, before the activation scale).
+
 ## `generate.py` — streaming inference from a trained checkpoint
 
 training produces a checkpoint; this is what actually talks to it. it loads
