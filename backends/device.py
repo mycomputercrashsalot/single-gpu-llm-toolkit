@@ -30,6 +30,14 @@ class BackendDevice:
 
     @property
     def torch_device(self) -> torch.device:
+        # MLX is not PyTorch -- there is no torch device behind it. Tools
+        # with mlx paths branch on dev.name == "mlx" before ever reading
+        # this property; reaching here means the tool's mlx branch was
+        # skipped, so fail loudly instead of handing back a bogus device.
+        if self.backend.name == "mlx":
+            raise ValueError(
+                "the mlx backend has no torch device -- mlx paths in the "
+                "tools must branch on dev.name == 'mlx' and use mx arrays")
         # ROCm builds of PyTorch report themselves through the "cuda" device
         # type/namespace -- torch.cuda.is_available(), torch.cuda.set_device(),
         # etc. all work on ROCm, but PyTorch has NO "rocm" device type string.

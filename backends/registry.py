@@ -1,10 +1,10 @@
 """Backend registry and auto-detection.
 
-This toolkit targets AMD ROCm. The only two registered backends are ROCm
-(the real target) and CPU (the universal fallback every other tool in this
-repo already degrades to for testing/dev without real hardware — not a
-competing accelerator vendor). Users can pin a backend with `--backend rocm`
-or `--backend cpu`.
+Four registered backends: ROCm (the original target), CUDA (NVIDIA -- the
+same torch.cuda namespace, so it cannot co-report with ROCm), MLX (Apple
+silicon, a non-torch runtime -- tools branch on the name), and CPU (the
+universal fallback every tool degrades to for testing/dev without real
+hardware). Users can pin one with `--backend rocm|cuda|mlx|cpu`.
 """
 
 from __future__ import annotations
@@ -13,10 +13,14 @@ from typing import Type
 
 from backends.base import ComputeBackend
 from backends.cpu import CpuBackend
+from backends.cuda import CudaBackend
+from backends.mlx import MlxBackend
 from backends.rocm import RocmBackend
 
 _BACKEND_CLASSES: tuple[Type[ComputeBackend], ...] = (
     RocmBackend,
+    CudaBackend,
+    MlxBackend,
     CpuBackend,
 )
 

@@ -151,14 +151,14 @@ def test_gradient_accumulation_matches_single_larger_batch():
 # ── Compute backends (backends/) ────────────────────────────────────────────
 
 def test_list_backends_includes_expected():
-    """This toolkit targets AMD ROCm -- CPU is registered as the universal
-    fallback (every other tool in this repo already degrades to it for
-    testing/dev without real hardware), not a second accelerator vendor."""
+    """Four registered backends: ROCm (the original target), CUDA (NVIDIA),
+    MLX (Apple silicon) and CPU (the universal fallback every tool degrades
+    to for testing/dev without real hardware)."""
     from backends import list_backends
     names = list_backends()
-    for expected in ("rocm", "cpu"):
+    for expected in ("rocm", "cuda", "mlx", "cpu"):
         assert expected in names, f"missing backend {expected} in {names}"
-    assert len(names) == 2, f"expected exactly rocm+cpu, got {names}"
+    assert len(names) == 4, f"expected exactly the four backends, got {names}"
 
 
 def test_get_backend_unknown_raises():
@@ -196,11 +196,13 @@ def test_backend_device_moves_tensor():
 
 def test_backend_prefer_unavailable_falls_back():
     """If the user requests an unavailable backend, auto-detection falls back
-    instead of crashing."""
+    to the first AVAILABLE backend instead of crashing (mlx on Apple
+    silicon, cpu on bare runners) -- never the unavailable one."""
     from backends import default_device
     # ROCm is unavailable on macOS/CPU test runners; this should still succeed.
     dev = default_device(prefer="rocm")
-    assert dev.name == "cpu"
+    assert dev.name != "rocm"
+    assert dev.backend.is_available()
 
 
 # ── Model-family registry (models/) ─────────────────────────────────────────

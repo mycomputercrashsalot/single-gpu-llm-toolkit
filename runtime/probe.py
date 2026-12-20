@@ -131,7 +131,12 @@ def resolve_dtype(device: BackendDevice, requested: str | None) -> str:
         requested = "bf16"
 
     if requested in ("bf16", "fp16"):
-        if requested == "bf16" and not torch.cuda.is_bf16_supported(device=device.index) and device.name == "rocm":
+        # The bf16 probe is a torch.cuda call: only make it for backends
+        # that HAVE a torch cuda device (rocm reports through the same
+        # namespace). Reaching it on cpu/mlx crashed resolve_dtype with
+        # either an unexpected-kwarg error or a no-CUDA error -- cpu eval
+        # with --dtype bf16 (the default) hit this on every run.
+        if requested == "bf16" and device.name == "rocm" and not torch.cuda.is_bf16_supported(device=device.index):
             warnings.warn("bf16 not supported on this device; falling back to fp16")
             return "fp16"
         return requested
