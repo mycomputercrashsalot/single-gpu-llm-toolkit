@@ -19,7 +19,9 @@ import sys
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", help="Checkpoint directory.")
-    ap.add_argument("--data", help="Input JSONL file.")
+    ap.add_argument("--data", help="Input JSONL file (one {\"text\": ...} per "
+                    "line) or a plain-text file (split into documents on "
+                    "blank lines).")
     # dest is batch_size/seq_length (not train_cpt.py's batch/max_seq_len) --
     # this file's own batching loop below reads args.batch_size/args.seq_length,
     # so the dest names have to match that, not the other tools' convention.
@@ -27,12 +29,15 @@ def main():
     ap.add_argument("--batch-size", "--batch", type=int, default=1,
                     dest="batch_size")
     ap.add_argument("--seq-length", "--max-seq-len", type=int, default=2048,
-                    dest="seq_length")
+                    dest="seq_length",
+                    help="Scoring window length. Documents longer than this "
+                         "are scored in overlapping windows (half overlap) "
+                         "with each token counted exactly once.")
     ap.add_argument("--dtype", choices=["fp32", "fp16", "bf16", "fp8"], default="bf16")
     ap.add_argument("--device", default=None,
-                    help="Device override (rocm, cpu). 'cuda' is accepted as an "
-                         "alias for 'rocm' since ROCm reports through the cuda "
-                         "namespace.")
+                    help="Device override (rocm, cuda, mlx, cpu). On Apple "
+                         "silicon the auto-detected mlx backend is used "
+                         "unless another device is requested.")
     ap.add_argument("--backend", default=None, help="Backend override for environment setup.")
     ap.add_argument("--flash-attn", action="store_true", default=False,
                     help="Use Flash Attention 2 for the eval forward pass. Matches "
@@ -84,6 +89,19 @@ def main():
     if not args.model or not args.data:
         ap.error("--model and --data are required (unless --selftest).")
 
+    from backends import autodetect_backend, get_backend
+
+    prefer = args.backend or args.device
+    # The mlx path needs no torch model loading (weights come through
+    # mlx-lm), so decide it before any torch import. An explicit mlx
+    # device/backend forces it; with no preference, an auto-detected mlx
+    # backend (Apple silicon) uses it -- that is the point of the backend.
+    use_mlx = prefer == "mlx" or (prefer is None and
+                                  autodetect_backend().name == "mlx")
+    if use_mlx:
+        _run_mlx(args)
+        return
+
     try:
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
@@ -92,7 +110,6 @@ def main():
     # ROCm bootstrap before torch import -- same ordering requirement as
     # generate.py / train_cpt.py (HSA_OVERRIDE_GFX_VERSION must be set before
     # the ROCm device runtime initializes).
-    from backends import get_backend
     backend = get_backend(args.backend) if args.backend else None
     if backend is None or backend.name == "rocm":
         from rocm_env import setup_rocm_env_from_args
@@ -103,11 +120,11 @@ def main():
     from backends import default_device
     from runtime import DTYPE_MAP, resolve_dtype
 
-    # Map common aliases: ROCm exposes itself through torch's "cuda" namespace,
-    # so users often pass --device cuda. Accept it as "rocm" rather than
-    # letting get_backend raise ValueError.
-    prefer = args.backend or args.device
-    if prefer == "cuda":
+    # 'cuda' now means the NVIDIA backend. On an AMD box torch.version.hip is
+    # set, the CUDA backend would report unavailable, and autodetect would
+    # warn before walking to ROCm -- the old hard alias did the same fallback
+    # silently, so keep it silent by mapping here when hip is present.
+    if prefer == "cuda" and torch.version.hip is not None:
         prefer = "rocm"
     dev = default_device(prefer=prefer)
     dtype_str = resolve_dtype(dev, args.dtype)
@@ -165,21 +182,7 @@ def main():
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    texts = []
-    with open(args.data) as f:
-        for i, line in enumerate(f):
-            if args.max_samples is not None and i >= args.max_samples:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                print(f"[evaluate] WARNING: skipping malformed JSONL line {i+1}: {exc}",
-                      file=sys.stderr)
-                continue
-            texts.append(obj["text"])
+    texts = _load_texts(args.data, args.max_samples)
     if not texts:
         raise SystemExit("ERROR: no valid samples found in data file")
 
@@ -220,13 +223,140 @@ def main():
                             labels=labels)
             loss = outputs.loss.item()
 
-            n_tokens = (labels != -100).sum().item()
+            # HF's causal-LM loss scores positions 1..L-1 (the shifted
+            # labels); counting (labels != -100) also counted each row's
+            # position-0 label, which no shifted target ever scores, and
+            # skewed the weighted mean. The shifted-target count is the
+            # attended mask excluding position 0.
+            n_tokens = (attention_mask[:, 1:] == 1).sum().item()
             total_loss += loss * n_tokens
             total_tokens += n_tokens
 
     mean_loss = total_loss / max(total_tokens, 1)
     ppl = math.exp(mean_loss)
-    print(f"[evaluate] mean_loss={mean_loss:.4f} perplexity={ppl:.2f} tokens={total_tokens}")
+    bits_per_token = mean_loss / math.log(2)
+    print(f"[evaluate] mean_loss={mean_loss:.4f} perplexity={ppl:.2f} "
+          f"bits/token={bits_per_token:.3f} tokens={total_tokens}")
+
+
+def _load_texts(path: str, max_samples: int | None = None) -> list[str]:
+    """Read the eval corpus: a .jsonl file (one {"text": ...} object per
+    line, the format train_cpt.py produces) or any other file as plain text,
+    split into documents on blank lines (paragraph groups)."""
+    with open(path) as f:
+        content = f.read()
+    content = content.replace("\r\n", "\n")
+    texts: list[str] = []
+    if path.endswith(".jsonl"):
+        for i, line in enumerate(content.splitlines()):
+            if max_samples is not None and len(texts) >= max_samples:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                print(f"[evaluate] WARNING: skipping malformed JSONL line {i+1}: {exc}",
+                      file=sys.stderr)
+                continue
+            texts.append(obj["text"])
+    else:
+        for doc in content.split("\n\n"):
+            doc = doc.strip()
+            if not doc:
+                continue
+            if max_samples is not None and len(texts) >= max_samples:
+                break
+            texts.append(doc)
+    return texts
+
+
+def _mlx_window_nll(model, ids: list[int], seq_length: int) -> tuple[float, int]:
+    """NLL over `ids` scored once per token with half-overlapping windows:
+    a window only scores the tokens its predecessor did not already cover,
+    so long documents are fully evaluated without double counting."""
+    import mlx.core as mx
+    stride = max(1, seq_length // 2)
+    total_nll = 0.0
+    total_tokens = 0
+    start = 0
+    next_unscored = 1  # absolute index of the first token without a score
+    while True:
+        window = ids[start:start + seq_length]
+        if len(window) < 2:
+            break
+        logits = model(mx.array(window)[None])          # (1, T, V)
+        # stable log-softmax: mx.nn.log_softmax exists, but the plain
+        # logsumexp form avoids importing mlx.nn for one op
+        logprobs = logits[0] - mx.logsumexp(logits[0], axis=-1, keepdims=True)
+        targets = mx.array(window[1:])[..., None]
+        # take_along_axis pairs row i with target i -- plain advanced
+        # indexing (logprobs[:-1, targets]) is a cross product in mlx, not
+        # the numpy pairing, and silently sums 8x too many terms
+        tok_nll = -mx.take_along_axis(logprobs[:-1], targets, axis=-1)[..., 0]
+        # window[i] holds absolute index start+i; window[i+1]'s score is
+        # kept only for absolute indices >= next_unscored
+        first = max(0, next_unscored - (start + 1))
+        sel = tok_nll[first:].astype(mx.float32)
+        total_nll += float(mx.sum(sel))
+        total_tokens += int(sel.shape[0])
+        next_unscored = start + len(window)
+        if start + len(window) >= len(ids):
+            break
+        start += stride
+    return total_nll, total_tokens
+
+
+def _run_mlx(args):
+    """The MLX path: loads mlx-format checkpoints through mlx-lm and scores
+    on Apple silicon. No torch, no ROCm env, no flash-attn flags."""
+    try:
+        from mlx_lm import load
+    except ImportError as exc:
+        raise SystemExit(
+            "the mlx path needs mlx-lm (pip install mlx-lm); it loads "
+            "mlx-format checkpoints (converted with `mlx_lm convert`)") from exc
+
+    from backends import default_device
+    dev = default_device(prefer="mlx")
+    print(f"[evaluate] backend=mlx device={dev.arch_tag() or 'apple-gpu'}")
+
+    model, tokenizer = load(args.model)
+    model.eval()
+
+    texts = _load_texts(args.data, args.max_samples)
+    if not texts:
+        raise SystemExit("ERROR: no valid samples found in data file")
+
+    print(f"[evaluate] tokenizing {len(texts)} samples ...")
+    # mlx-lm wraps the HF tokenizer; __call__ is not forwarded but .encode
+    # is (via __getattr__), and its default add_special_tokens=True matches
+    # the torch path's explicit setting.
+    tokenized = [tokenizer.encode(t) for t in texts]
+
+    total_nll = 0.0
+    total_tokens = 0
+    print(f"[evaluate] evaluating {len(tokenized)} samples (mlx) ...")
+    dev.reset_peak_memory_stats()
+    for ids in tokenized:
+        if len(ids) < 2:
+            continue  # a single token has no context to score against
+        nll, n_tok = _mlx_window_nll(model, ids, args.seq_length)
+        total_nll += nll
+        total_tokens += n_tok
+    dev.synchronize()
+    peak_gb = dev.max_memory_allocated() / 1024**3
+
+    if total_tokens == 0:
+        raise SystemExit("ERROR: every sample was too short to score "
+                         "(need at least 2 tokens per document)")
+    mean_loss = total_nll / total_tokens
+    ppl = math.exp(mean_loss)
+    bits_per_token = mean_loss / math.log(2)
+    print(f"[evaluate] mean_loss={mean_loss:.4f} perplexity={ppl:.2f} "
+          f"bits/token={bits_per_token:.3f} tokens={total_tokens} "
+          f"peak={peak_gb:.1f}GB")
 
 
 def _self_test():
@@ -283,17 +413,138 @@ def _self_test():
         finally:
             sys.argv = old_argv
 
-        m = re.search(r"mean_loss=([0-9.]+) perplexity=([0-9.]+) tokens=(\d+)",
+        m = re.search(r"mean_loss=([0-9.]+) perplexity=([0-9.]+) "
+                      r"bits/token=([0-9.]+) tokens=(\d+)",
                       buf.getvalue())
         assert m, ("main() did not print its metrics line, got:\n"
                    + buf.getvalue())
-        mean_loss, ppl, n_tokens = (float(m.group(1)), float(m.group(2)),
-                                    int(m.group(3)))
+        mean_loss, ppl = float(m.group(1)), float(m.group(2))
+        bits_per_token, n_tokens = float(m.group(3)), int(m.group(4))
         assert math.isfinite(mean_loss) and mean_loss > 0.0, mean_loss
         assert math.isfinite(ppl) and ppl > 0.0, ppl
         assert n_tokens > 0, n_tokens
+        # bits/token is the same nll in bits: cross-check the conversion
+        # (the printed value carries 3 decimals, so tolerate half of that)
+        expected_bits = mean_loss / math.log(2)
+        assert abs(bits_per_token - expected_bits) < 5e-4, \
+            (bits_per_token, expected_bits)
         print(f"  OK (mean_loss={mean_loss:.4f} finite, perplexity={ppl:.2f} > 0, "
+              f"bits/token={bits_per_token:.3f} consistent, "
               f"tokens={n_tokens} > 0)")
+
+    print("[selftest] evaluate: plain-text (non-JSONL) input on the same path")
+    with tempfile.TemporaryDirectory() as td:
+        from transformers import GPT2Config, GPT2LMHeadModel, GPT2TokenizerFast
+
+        model_dir = os.path.join(td, "tiny_gpt2_txt")
+        cfg = GPT2Config(vocab_size=50257, n_positions=128, n_embd=32,
+                         n_layer=2, n_head=4)
+        GPT2LMHeadModel(cfg).save_pretrained(model_dir)
+        try:
+            GPT2TokenizerFast.from_pretrained("gpt2").save_pretrained(model_dir)
+        except Exception as exc:
+            print(f"[selftest] SKIP: GPT-2 tokenizer unavailable ({exc}).")
+            return
+
+        data = os.path.join(td, "corpus.txt")
+        with open(data, "w") as f:
+            f.write("hello world\n\nthe quick brown fox\n\n"
+                    "pack my box with five dozen jugs\n")
+
+        old_argv = sys.argv
+        sys.argv = ["evaluate.py", "--model", model_dir, "--data", data,
+                    "--device", "cpu", "--dtype", "fp32",
+                    "--batch-size", "2", "--seq-length", "64"]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                main()
+        finally:
+            sys.argv = old_argv
+        m = re.search(r"perplexity=([0-9.]+) bits/token=([0-9.]+) tokens=(\d+)",
+                      buf.getvalue())
+        assert m, ("plain-text main() did not print metrics, got:\n"
+                   + buf.getvalue())
+        n_tokens = int(m.group(3))
+        assert n_tokens > 0, n_tokens
+        print(f"  OK (plain text parsed into documents, tokens={n_tokens})")
+
+    print("[selftest] evaluate: mlx path vs torch path on the same tiny model")
+    try:
+        import mlx.core as mx  # noqa: F401
+        import mlx_lm
+        from mlx_lm.convert import convert
+    except ImportError as exc:
+        print(f"[selftest] SKIP: mlx/mlx-lm unavailable ({exc}) -- the mlx "
+              f"path is implemented but not exercised on this machine.")
+        print("\n[selftest] All checks passed (CPU-only, no GPU required).")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        from transformers import LlamaConfig, LlamaForCausalLM, GPT2TokenizerFast
+
+        torch_dir = os.path.join(td, "tiny_llama_mlxcmp")
+        mlx_dir = os.path.join(td, "tiny_llama_mlx")
+        # llama arch: mlx-lm's llama converter is the robust one (its gpt2
+        # converter chokes on tiny configs); the gpt2 tokenizer gives both
+        # paths the same ids to score.
+        cfg = LlamaConfig(vocab_size=50257, hidden_size=32,
+                          num_hidden_layers=2, num_attention_heads=4,
+                          num_key_value_heads=4, intermediate_size=64,
+                          max_position_embeddings=128)
+        LlamaForCausalLM(cfg).save_pretrained(torch_dir)
+        try:
+            GPT2TokenizerFast.from_pretrained("gpt2").save_pretrained(torch_dir)
+        except Exception as exc:
+            print(f"[selftest] SKIP: GPT-2 tokenizer unavailable ({exc}).")
+            print("\n[selftest] All checks passed (CPU-only, no GPU required).")
+            return
+
+        data = os.path.join(td, "corpus.txt")
+        with open(data, "w") as f:
+            f.write("the quick brown fox jumps over the lazy dog\n\n"
+                    "pack my box with five dozen liquor jugs\n")
+
+        try:
+            convert(torch_dir, mlx_path=mlx_dir)
+        except Exception as exc:
+            print(f"[selftest] SKIP: mlx conversion of the tiny checkpoint "
+                  f"failed ({exc}) -- mlx-lm version mismatch.")
+            print("\n[selftest] All checks passed (CPU-only, no GPU required).")
+            return
+
+        results = {}
+        for label, argv in (
+            ("torch", ["evaluate.py", "--model", torch_dir, "--data", data,
+                       "--device", "cpu", "--dtype", "fp32", "--seq-length", "32"]),
+            ("mlx", ["evaluate.py", "--model", mlx_dir, "--data", data,
+                     "--backend", "mlx", "--seq-length", "32"]),
+        ):
+            old_argv = sys.argv
+            sys.argv = argv
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    main()
+            finally:
+                sys.argv = old_argv
+            m = re.search(r"perplexity=([0-9.]+) bits/token=([0-9.]+) "
+                          r"tokens=(\d+)", buf.getvalue())
+            assert m, (f"{label} path did not print metrics, got:\n"
+                       + buf.getvalue())
+            results[label] = (float(m.group(1)), float(m.group(2)),
+                              int(m.group(3)))
+
+        torch_ppl, mlx_ppl = results["torch"][0], results["mlx"][0]
+        # same weights, same scoring scheme: fp32 CPU-torch vs the mlx load
+        # of the same converted weights should agree closely (both fp32 here
+        # -- convert keeps the source dtype when no quantization is asked).
+        assert abs(torch_ppl - mlx_ppl) / torch_ppl < 0.02, \
+            ("torch and mlx perplexities disagree:", results)
+        assert results["torch"][2] == results["mlx"][2], \
+            ("token counts differ between paths:", results)
+        print(f"  OK (torch ppl={torch_ppl:.3f} vs mlx ppl={mlx_ppl:.3f}, "
+              f"tokens={results['torch'][2]} both paths)")
 
     print("\n[selftest] All checks passed (CPU-only, no GPU required).")
 
