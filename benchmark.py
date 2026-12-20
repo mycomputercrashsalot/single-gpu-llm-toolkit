@@ -20,6 +20,7 @@ Self-test (no GPU/model required — exercises config parser + table formatter):
 """
 
 import argparse
+import json
 import time
 
 
@@ -178,6 +179,91 @@ def run_gen_benchmark(model_path: str, prompt_len: int, gen_len: int,
     del model
     dev.empty_cache()
     return result
+
+
+# ── benchmark history: cumulative runs, comparable over time ─────────────────
+#
+# a benchmark that prints and vanishes makes every claim anecdotal. --save
+# appends each run to a jsonl; --compare reads it back grouped by config,
+# oldest to newest, with the delta vs the previous run of the same config —
+# so driver updates, config changes, and new hardware become measurements.
+
+CONFIG_KEYS_TRAIN = ("batch", "seqlen", "dtype", "flash", "compile")
+CONFIG_KEYS_GEN = ("prompt_len", "gen_len", "gen_batch")
+DEFAULT_HISTORY_PATH = ".benchmark_history.jsonl"
+
+
+def save_history(path: str, kind: str, model: str, results: list[dict]) -> int:
+    """Append one history line per result row. Backend/arch come from the
+    auto-detected backend at save time."""
+    import datetime
+    from backends import autodetect_backend
+    backend = autodetect_backend()
+    backend_name = backend.name
+    arch = backend.get_arch_tag(0) or "unknown"
+    n = 0
+    with open(path, "a") as f:
+        for r in results:
+            rec = {"ts": datetime.datetime.now().isoformat(timespec="seconds"),
+                   "kind": kind, "model": model,
+                   "backend": backend_name, "arch": arch, **r}
+            f.write(json.dumps(rec) + "\n")
+            n += 1
+    return n
+
+
+def load_history(path: str) -> list[dict]:
+    rows = []
+    with open(path) as f:
+        for i, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                log(f"WARNING: skipping malformed history line {i + 1}")
+    return rows
+
+
+def format_compare(path: str, model: str | None, kind: str | None) -> str:
+    """Group history entries by (kind, config), oldest -> newest, with the
+    tok/s delta vs the previous run of the same config."""
+    rows = load_history(path)
+    if model:
+        rows = [r for r in rows if r.get("model") == model]
+    if kind:
+        rows = [r for r in rows if r.get("kind") == kind]
+    if not rows:
+        return "(no history entries match)"
+    groups: dict = {}
+    for r in rows:
+        keys = CONFIG_KEYS_TRAIN if r.get("kind") == "train" else CONFIG_KEYS_GEN
+        sig = tuple(r.get(k) for k in keys)
+        groups.setdefault((r.get("kind"), sig), []).append(r)
+
+    lines = []
+    for (k, sig), rs in sorted(groups.items(), key=lambda kv: kv[1][0]["ts"]):
+        rs.sort(key=lambda r: r["ts"])
+        config_str = " ".join(f"{a}={b}" for a, b in zip(
+            (CONFIG_KEYS_TRAIN if k == "train" else CONFIG_KEYS_GEN), sig)
+            if b is not None)
+        lines.append(f"{k}  {config_str}  ({len(rs)} run"
+                     f"{'s' if len(rs) != 1 else ''})")
+        prev = None
+        for r in rs:
+            tps = r.get("tokens_per_sec")
+            delta = ""
+            if tps is not None and prev:
+                d = (tps - prev) / prev * 100
+                delta = f"  ({d:+.1f}% vs prev)"
+            lines.append(f"  {r.get('ts', '?')}  {r.get('backend', '-'):>5} "
+                         f"{r.get('arch', '-')[:12]:>12}  "
+                         f"{tps:,.0f} tok/s  "
+                         f"{r.get('peak_vram_gb', 0):.1f} GB{delta}")
+            if tps is not None:
+                prev = tps
+    return "\n".join(lines)
 
 
 def format_gen_table(result: dict) -> str:
@@ -532,7 +618,22 @@ def main():
                     help="Compute backend to use (auto-detected if unset; "
                          "mlx runs the mlx-lm generation path on Apple "
                          "silicon).")
+    ap.add_argument("--save", action="store_true", default=False,
+                    help="Append this run's results to the history file "
+                         "(--history, default .benchmark_history.jsonl in "
+                         "the current directory).")
+    ap.add_argument("--compare", action="store_true", default=False,
+                    help="Don't run anything: print the history file "
+                         "grouped by config, oldest to newest, with the "
+                         "tok/s delta vs the previous run of each config.")
+    ap.add_argument("--history", type=str, default=DEFAULT_HISTORY_PATH,
+                    help="History file path (default "
+                         ".benchmark_history.jsonl).")
     args = ap.parse_args()
+
+    if args.compare:
+        print(format_compare(args.history, args.model, None))
+        return
 
     if args.gen:
         log(f"generation benchmark: prompt_len={args.gen_prompt_len}, "
@@ -557,6 +658,9 @@ def main():
                                        args.gen_len, args.warmup, args.steps,
                                        args.gfx_override, args.hip_alloc_conf,
                                        backend_name=args.backend)
+        if args.save:
+            n = save_history(args.history, "gen", args.model, [result])
+            log(f"saved {n} entr{'y' if n == 1 else 'ies'} to {args.history}")
         print("\n" + format_gen_table(result))
         return
 
@@ -571,6 +675,10 @@ def main():
                             backend_name=args.backend)
 
     print("\n" + format_table(results))
+
+    if args.save:
+        n = save_history(args.history, "train", args.model, results)
+        log(f"saved {n} entr{'y' if n == 1 else 'ies'} to {args.history}")
 
 
 def _self_test():
@@ -622,6 +730,50 @@ def _self_test():
     assert "45.2" in gen_table
     assert "80" in gen_table  # 79.5 rounds to 80 with ,.0f format
     print("  OK (generation table formatter produces aligned output)")
+
+    # history: save -> compare round-trip on synthetic records
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        hist = os.path.join(td, "hist.jsonl")
+        base = {"batch": 2, "seqlen": 1024, "dtype": "bf16", "flash": 0,
+                "compile": 0, "peak_vram_gb": 78.2, "step_ms": 45.3}
+        r1 = {**base, "tokens_per_sec": 10000.0}
+        r2 = {**base, "tokens_per_sec": 11250.0}
+        # three runs: two of the same config (a 12.5% jump), one different
+        with open(hist, "w") as f:
+            f.write('{"ts": "2026-12-20T10:00:00", "kind": "train", '
+                    '"model": "/m", "backend": "rocm", "arch": "gfx942", '
+                    '"tokens_per_sec": 10000.0, "batch": 2, "seqlen": 1024, '
+                    '"dtype": "bf16", "flash": 0, "compile": 0, '
+                    '"peak_vram_gb": 78.2, "step_ms": 45.3}\n')
+            f.write('{"ts": "2026-12-20T11:00:00", "kind": "train", '
+                    '"model": "/m", "backend": "rocm", "arch": "gfx942", '
+                    '"tokens_per_sec": 11250.0, "batch": 2, "seqlen": 1024, '
+                    '"dtype": "bf16", "flash": 0, "compile": 0, '
+                    '"peak_vram_gb": 78.2, "step_ms": 40.1}\n')
+            f.write("not json at all\n")  # malformed lines are skipped
+            f.write('{"ts": "2026-12-20T12:00:00", "kind": "train", '
+                    '"model": "/m", "backend": "cuda", "arch": "sm89", '
+                    '"tokens_per_sec": 20000.0, "batch": 4, "seqlen": 1024, '
+                    '"dtype": "bf16", "flash": 0, "compile": 0, '
+                    '"peak_vram_gb": 71.0, "step_ms": 22.0}\n')
+        table = format_compare(hist, None, None)
+        assert "(2 runs)" in table, table
+        assert "+12.5% vs prev" in table, table
+        assert "gfx942" in table and "sm89" in table
+        assert "not json" not in table
+        # model filter excludes everything -> honest empty output
+        assert format_compare(hist, "/other-model", None) == \
+            "(no history entries match)"
+        # save_history appends to the same file
+        n = save_history(hist, "train", "/m", [r1])
+        assert n == 1
+        rows = load_history(hist)
+        assert len(rows) == 4
+        assert rows[-1]["kind"] == "train" and rows[-1]["model"] == "/m"
+        assert "ts" in rows[-1] and "backend" in rows[-1]
+        print("  OK (history save/compare round-trip, deltas, malformed skip)")
 
     print("\n[selftest] All checks passed (no GPU required — run with a real "
           "model on AMD hardware for actual numbers).")
