@@ -1,9 +1,10 @@
 # single-gpu-llm-toolkit
 
-twenty-two standalone tools (twenty Python, two shell) for adapting an LLM
-checkpoint on a single AMD GPU under ROCm/PyTorch. no cluster and no
-orchestration framework. multi-gpu nodes work too, through `--ddp`/`--fsdp`
-(torch.distributed), but the target is one card.
+twenty-three standalone tools (twenty-one Python, two shell) for adapting an
+LLM checkpoint on a single GPU: AMD ROCm, NVIDIA CUDA, or Apple MLX — one
+toolkit, three vendors. no cluster and no orchestration framework.
+multi-gpu nodes work too, through `--ddp`/`--fsdp` (torch.distributed), but
+the target is one card.
 
 the pipeline runs from base checkpoint to trained model: shrink the
 tokenizer, grow the model's width and depth, continue-pretrain or
@@ -124,20 +125,29 @@ docker run --device /dev/kfd --device /dev/dri --group-add video \
            python3 train_cpt.py --model ... --save ...
 ```
 
-**option 2: pip (install ROCm torch first from [pytorch.org](https://pytorch.org/get-started/locally/), then the rest):**
+**option 2: pip (install your vendor's torch first — the ROCm build from
+[AMD's index](https://pytorch.org/get-started/locally/), CUDA from pypi or
+the standard wheel — then the rest):**
 
 ```bash
 pip install -r requirements.txt
 ```
 
 `requirements.txt` lists tested-known-good versions. `torch` is not in it —
-the ROCm build must come from AMD's index, not pypi. install it first.
+on ROCm the build must come from AMD's index, not pypi; on CUDA/MLX install
+torch (or nothing but `mlx` + `mlx-lm`) before this step.
 
 **AMD consumer/older cards:** if your GPU's gfx arch isn't in the torch
 wheel's compiled list (common on rdna1/2, older cards), `train_cpt.py` calls
 `rocm_env.py` automatically at startup to detect and set
 `HSA_OVERRIDE_GFX_VERSION`. see [`rocm_env.py`](#rocm_envpy--amd-gpu-arch-detection--override)
 below. you can also force it with `--gfx-override gfx1100`.
+
+**Apple silicon:** the eval and LR tools run natively on MLX — `pip install
+mlx mlx-lm` and the auto-detected backend picks it up. MLX consumes
+mlx-format checkpoints (`mlx_lm convert` converts a torch checkpoint);
+training on MLX is the one path this toolkit does not ship — training is
+torch on ROCm/CUDA/CPU.
 
 ### supported AMD hardware
 
@@ -634,6 +644,20 @@ batched runs time the batched prefill (ttft) and the full generate call
 directly. on Apple silicon `--gen` runs the mlx path (mlx-lm's
 `stream_generate`/`batch_generate`) — auto-detected, or force it with
 `--backend mlx`.
+
+### run history (`--save` / `--compare`)
+
+a benchmark that prints and vanishes makes every claim anecdotal.
+`--save` appends each run (config, tok/s, VRAM, timestamp, backend, arch)
+to `.benchmark_history.jsonl`; `--compare` reads it back grouped by
+config, oldest to newest, with the tok/s delta vs the previous run of the
+same config — so driver updates, config changes, and new cards become
+comparable measurements instead of anecdotes.
+
+```
+python3 benchmark.py --model ... --gen --save
+python3 benchmark.py --compare
+```
 
 ## `mem_autotune.py` — pick the freeze/checkpoint/batch config for you
 
