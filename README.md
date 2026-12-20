@@ -93,6 +93,7 @@ the two shell scripts are covered by `tests/test_shell.py` with faked
   - [`preprocess_data.py`](#preprocess_datapy--dedup-filter-and-pack-training-data)
   - [`benchmark.py`](#benchmarkpy--measure-throughput-and-vram-across-configs)
   - [`generate.py`](#generatepy--streaming-inference-from-a-trained-checkpoint)
+  - [`lr_find.py`](#lr_findpy--learning-rate-range-test)
   - [`compress_model.py`](#compress_modelpy--quantize-any-model-int8int4fp8)
   - [`tensor_parallel.py`](#tensor_parallelpy--auto-detect-multi-gpu-run-with-pipeline-parallelism)
   - [`smart_hipify.py`](#smart_hipifypy--intelligent-cudahip-converter)
@@ -626,6 +627,14 @@ python3 benchmark.py --model ./checkpoints/base_expanded_15b --gen \
     --gen-prompt-len 2048 --gen-len 256
 ```
 
+`--gen-batch N` decodes N sequences in parallel — what serving N concurrent
+requests looks like. aggregate tokens/s scales with the batch; per-sequence
+TPOT shows the serving cost. at batch 1 the streamer-based path is used;
+batched runs time the batched prefill (ttft) and the full generate call
+directly. on Apple silicon `--gen` runs the mlx path (mlx-lm's
+`stream_generate`/`batch_generate`) — auto-detected, or force it with
+`--backend mlx`.
+
 ## `mem_autotune.py` — pick the freeze/checkpoint/batch config for you
 
 `benchmark.py` measures configs you name; this one finds them. give it the
@@ -725,17 +734,43 @@ python3 compress_model.py --src ./checkpoints/base_15b --dst ./checkpoints/base_
 
 ## `evaluate.py` — batch perplexity evaluation
 
-computes mean cross-entropy loss and perplexity on a JSONL dataset (each line
-needs a `"text"` field) using a trained checkpoint. malformed lines are
-skipped with a warning instead of crashing. uses `torch.inference_mode()` and
-passes `attention_mask` so padded positions don't skew the loss. supports all
-dtypes (fp32/fp16/bf16/fp8) via the shared `runtime.DTYPE_MAP` +
-`resolve_dtype`, with FP8 falling back to BF16 on hardware without native
+computes mean cross-entropy loss, perplexity, and bits/token on a JSONL
+dataset (each line needs a `"text"` field) or a plain-text file (documents
+split on blank lines) using a trained checkpoint. malformed lines are
+skipped with a warning instead of crashing. uses `torch.inference_mode()`
+and passes `attention_mask` so padded positions don't skew the loss, and
+only the SHIFTED targets are counted (each document's first token has no
+context and is never scored). documents longer than `--seq-length` are
+scored in half-overlapping windows with each token counted exactly once.
+supports all dtypes (fp32/fp16/bf16/fp8) via the shared `runtime.DTYPE_MAP`
++ `resolve_dtype`, with FP8 falling back to BF16 on hardware without native
 fp8. honors `--gfx-override`/`--hip-alloc-conf` for consumer AMD cards, same
 as `generate.py`.
 
+backends: rocm/cuda (torch), and **mlx** — on Apple silicon the eval runs
+natively through mlx-lm (`--backend mlx`, or just let auto-detection pick
+it). the mlx path loads mlx-format checkpoints (`mlx_lm convert` converts a
+torch checkpoint) and the selftest proves the two paths agree: same
+weights, same scoring, perplexities matching to fp32 tolerance.
+
 ```
 python3 evaluate.py --model ./checkpoints/model_cpt_1 --data eval.jsonl --batch-size 4
+python3 evaluate.py --model ./mlx_ckpt --data corpus.txt --backend mlx
+```
+
+## `lr_find.py` — learning-rate range test
+
+the LR that train_cpt.py defaults to is a starting point, not a law. this
+runs the classic range test (Smith 2015) against real training steps: the
+LR multiplies every step from `--lr-min` to `--lr-max`, the loss curve is
+printed per step, and the recommended range is the LR where the smoothed
+loss descends steepest — read as "start below this". supports all four
+backends (rocm/cuda/cpu via the trainer's own optimizer path, mlx via
+mlx-lm with the same last-fraction freeze window).
+
+```
+python3 lr_find.py --model ./checkpoints/base_expanded_15b --data ./data/cpt.jsonl \
+    --seq-len 2048 --freeze-frac 1.0 --lr-min 1e-7 --lr-max 1e-2 --steps 60
 ```
 
 ## `export_gguf.py` — export to GGUF for llama.cpp
