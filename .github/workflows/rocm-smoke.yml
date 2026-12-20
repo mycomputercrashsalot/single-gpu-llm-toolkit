@@ -2,8 +2,10 @@ name: rocm-smoke
 
 # Smoke test on a self-hosted ROCm (MI300X) runner.
 # Runs a 10-iter training loop + a short generate to verify the GPU path
-# works end-to-end. Triggered on push to main/PRs OR manually via
-# workflow_dispatch (so it doesn't consume GPU runner time on every push).
+# works end-to-end. MANUAL ONLY: no self-hosted `rocm`-labeled runner is
+# registered on this repo, so push triggers would queue forever (one did,
+# for six days, after the four-backend commit touched backends/**). Fire
+# it from the Actions tab when a real MI300X box is attached.
 #
 # PREREQUISITE: a self-hosted runner with the `rocm` label, ROCm installed,
 # and the repo checked out. See GitHub Actions docs for self-hosted runner
@@ -11,13 +13,6 @@ name: rocm-smoke
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'train_cpt.py'
-      - 'generate.py'
-      - 'backends/**'
-      - 'rocm_env.py'
 
 jobs:
   rocm-smoke:
