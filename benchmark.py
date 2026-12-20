@@ -189,6 +189,7 @@ def format_gen_table(result: dict) -> str:
         "-" * 42,
         f"{'Prompt length':<25} {result['prompt_len']:>15}",
         f"{'Generate length':<25} {result['gen_len']:>15}",
+        f"{'Batch (sequences)':<25} {result.get('gen_batch', 1):>15}",
         f"{'TTFT (ms)':<25} {result['ttft_ms']:>15.1f}",
         f"{'TPOT (ms)':<25} {result['tpot_ms']:>15.1f}",
         f"{'Total time (ms)':<25} {result['total_ms']:>15.0f}",
@@ -196,6 +197,175 @@ def format_gen_table(result: dict) -> str:
         f"{'Peak VRAM (GB)':<25} {result['peak_vram_gb']:>15.1f}",
     ]
     return "\n".join(lines)
+
+
+def run_gen_benchmark_batched(model_path: str, prompt_len: int, gen_len: int,
+                              gen_batch: int, warmup: int, steps: int,
+                              gfx_override: str, hip_alloc_conf: str,
+                              backend_name: str | None = None):
+    """Batched generation benchmark (torch backends): N identical sequences
+    decoded in parallel — what serving N concurrent requests of the same
+    workload looks like. TTFT is the batched prefill forward (the streamer
+    machinery is a per-sequence tool and would mis-attribute batch timing);
+    total is the full generate() call, TPOT the delta.
+    """
+    from backends import autodetect_backend, get_backend, BackendDevice
+    from runtime import DTYPE_MAP, resolve_dtype
+
+    backend = get_backend(backend_name) if backend_name else autodetect_backend()
+    if backend.name == "rocm":
+        from rocm_env import setup_rocm_env
+        setup_rocm_env(override=gfx_override, hip_alloc_conf=hip_alloc_conf)
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    dev = BackendDevice(backend=backend)
+    if not dev.backend.is_available():
+        raise SystemExit("ERROR: no compute device visible — benchmark needs a device.")
+
+    dtype_str = resolve_dtype(dev, "bf16")
+    torch_dtype = DTYPE_MAP[dtype_str]
+
+    log(f"loading model for batched generation benchmark: {model_path} on {dev} "
+        f"(batch={gen_batch})")
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path, torch_dtype=torch_dtype, trust_remote_code=True
+    ).to(dev.torch_device)
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    model.eval()
+
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    input_ids = torch.full((gen_batch, prompt_len), pad_id,
+                           dtype=torch.long, device=dev.torch_device)
+
+    with torch.inference_mode():
+        for _ in range(warmup):
+            _ = model.generate(input_ids, max_new_tokens=gen_len, use_cache=True,
+                               do_sample=False)
+            _ = model(input_ids)
+
+    dev.synchronize()
+    dev.reset_peak_memory_stats()
+
+    total_times = []
+    ttft_times = []
+    for _ in range(steps):
+        dev.synchronize()
+        t0 = time.perf_counter()
+        with torch.inference_mode():
+            # the batched prefill: one forward over all N sequences
+            _ = model(input_ids)
+            dev.synchronize()
+            ttft = time.perf_counter() - t0
+            _ = model.generate(input_ids, max_new_tokens=gen_len, use_cache=True,
+                               do_sample=False)
+            dev.synchronize()
+            total = time.perf_counter() - t0
+        total_times.append(total)
+        ttft_times.append(ttft)
+
+    peak_vram = dev.max_memory_allocated() / 1024**3
+    avg_ttft = sum(ttft_times) / len(ttft_times) * 1000
+    avg_total = sum(total_times) / len(total_times) * 1000
+    if gen_len >= 2:
+        avg_tpot = (avg_total - avg_ttft) / (gen_len - 1)
+    else:
+        avg_tpot = 0.0
+    tokens_per_s = gen_batch * gen_len / (sum(total_times) / len(total_times))
+
+    result = {
+        "prompt_len": prompt_len, "gen_len": gen_len, "gen_batch": gen_batch,
+        "ttft_ms": avg_ttft, "tpot_ms": avg_tpot,
+        "total_ms": avg_total, "tokens_per_sec": tokens_per_s,
+        "peak_vram_gb": peak_vram,
+    }
+    log(f"  TTFT: {avg_ttft:.1f}ms  TPOT: {avg_tpot:.1f}ms  "
+        f"total: {avg_total:.0f}ms  {tokens_per_s:,.0f} tok/s "
+        f"(batch={gen_batch})  VRAM: {peak_vram:.1f}GB")
+
+    del model
+    dev.empty_cache()
+    return result
+
+
+def run_gen_benchmark_mlx(model_path: str, prompt_len: int, gen_len: int,
+                          gen_batch: int, warmup: int, steps: int):
+    """MLX generation benchmark: mlx-lm loads the checkpoint (mlx-format),
+    stream_generate measures the single-stream path, batch_generate the
+    N-sequence path. Apple unified memory: peak figures come from the mlx
+    allocator."""
+    from backends import default_device
+    dev = default_device(prefer="mlx")
+    if not dev.backend.is_available():
+        raise SystemExit("ERROR: mlx backend reported unavailable.")
+    try:
+        from mlx_lm import load
+        from mlx_lm.generate import stream_generate, batch_generate
+    except ImportError as exc:
+        raise SystemExit("the mlx generation benchmark needs mlx-lm "
+                         "(pip install mlx-lm)") from exc
+
+    log(f"loading model for mlx generation benchmark: {model_path} "
+        f"(arch={dev.arch_tag() or 'apple-gpu'}, batch={gen_batch})")
+    model, tokenizer = load(model_path)
+    model.eval()
+
+    pad_id = tokenizer.pad_token_id if getattr(tokenizer, "pad_token_id",
+                                               None) is not None else 0
+    prompt = [pad_id] * prompt_len
+
+    for _ in range(warmup):
+        for _ in stream_generate(model, tokenizer, prompt, max_tokens=gen_len):
+            pass
+
+    total_times = []
+    ttft_times = []
+    peak_gb = 0.0
+    if gen_batch == 1:
+        for _ in range(steps):
+            dev.reset_peak_memory_stats()
+            t0 = time.perf_counter()
+            first = None
+            for _resp in stream_generate(model, tokenizer, prompt,
+                                         max_tokens=gen_len):
+                if first is None:
+                    first = time.perf_counter() - t0
+            total = time.perf_counter() - t0
+            total_times.append(total)
+            ttft_times.append(first if first is not None else total)
+            peak_gb = max(peak_gb, dev.max_memory_allocated() / 1024**3)
+    else:
+        prompts = [prompt] * gen_batch
+        for _ in range(steps):
+            dev.reset_peak_memory_stats()
+            t0 = time.perf_counter()
+            resp = batch_generate(model, tokenizer, prompts, max_tokens=gen_len)
+            total = time.perf_counter() - t0
+            total_times.append(total)
+            # the batched prefill is mlx-lm's prompt_time — the ttft
+            # equivalent for N sequences served at once
+            ttft_times.append(getattr(resp.stats, "prompt_time", 0.0) or 0.0)
+            peak_gb = max(peak_gb, dev.max_memory_allocated() / 1024**3)
+
+    avg_ttft = sum(ttft_times) / len(ttft_times) * 1000
+    avg_total = sum(total_times) / len(total_times) * 1000
+    if gen_len >= 2:
+        avg_tpot = (avg_total - avg_ttft) / (gen_len - 1)
+    else:
+        avg_tpot = 0.0
+    tokens_per_s = gen_batch * gen_len / (sum(total_times) / len(total_times))
+
+    result = {
+        "prompt_len": prompt_len, "gen_len": gen_len, "gen_batch": gen_batch,
+        "ttft_ms": avg_ttft, "tpot_ms": avg_tpot,
+        "total_ms": avg_total, "tokens_per_sec": tokens_per_s,
+        "peak_vram_gb": peak_gb,
+    }
+    log(f"  TTFT: {avg_ttft:.1f}ms  TPOT: {avg_tpot:.1f}ms  "
+        f"total: {avg_total:.0f}ms  {tokens_per_s:,.0f} tok/s "
+        f"(batch={gen_batch})  peak: {peak_gb:.1f}GB")
+    return result
 
 
 def run_benchmark(model_path: str, configs: list[dict], warmup: int, steps: int,
@@ -352,18 +522,41 @@ def main():
     ap.add_argument("--gen-len", type=int, default=128,
                     help="Number of tokens to generate in the generation benchmark "
                          "(default 128). Only used with --gen.")
+    ap.add_argument("--gen-batch", type=int, default=1,
+                    help="Number of sequences decoded in parallel for the "
+                         "generation benchmark (default 1). Aggregate tokens/s "
+                         "scales with the batch; per-sequence TPOT shows what "
+                         "serving N concurrent requests costs. Used with --gen.")
     ap.add_argument("--backend", type=str, default=None,
-                    choices=["rocm", "cpu"],
-                    help="Compute backend to use (auto-detected if unset).")
+                    choices=["rocm", "cuda", "mlx", "cpu"],
+                    help="Compute backend to use (auto-detected if unset; "
+                         "mlx runs the mlx-lm generation path on Apple "
+                         "silicon).")
     args = ap.parse_args()
 
     if args.gen:
         log(f"generation benchmark: prompt_len={args.gen_prompt_len}, "
-            f"gen_len={args.gen_len}, warmup={args.warmup}, steps={args.steps}")
-        result = run_gen_benchmark(args.model, args.gen_prompt_len, args.gen_len,
-                                   args.warmup, args.steps,
-                                   args.gfx_override, args.hip_alloc_conf,
-                                   backend_name=args.backend)
+            f"gen_len={args.gen_len}, batch={args.gen_batch}, "
+            f"warmup={args.warmup}, steps={args.steps}")
+        from backends import autodetect_backend
+        prefer = args.backend
+        if prefer == "mlx" or (prefer is None and
+                               autodetect_backend().name == "mlx"):
+            result = run_gen_benchmark_mlx(args.model, args.gen_prompt_len,
+                                           args.gen_len, args.gen_batch,
+                                           args.warmup, args.steps)
+        elif args.gen_batch > 1:
+            result = run_gen_benchmark_batched(args.model, args.gen_prompt_len,
+                                               args.gen_len, args.gen_batch,
+                                               args.warmup, args.steps,
+                                               args.gfx_override,
+                                               args.hip_alloc_conf,
+                                               backend_name=args.backend)
+        else:
+            result = run_gen_benchmark(args.model, args.gen_prompt_len,
+                                       args.gen_len, args.warmup, args.steps,
+                                       args.gfx_override, args.hip_alloc_conf,
+                                       backend_name=args.backend)
         print("\n" + format_gen_table(result))
         return
 
