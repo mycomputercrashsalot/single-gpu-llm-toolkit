@@ -782,6 +782,21 @@ python3 evaluate.py --model ./checkpoints/model_cpt_1 --data eval.jsonl --batch-
 python3 evaluate.py --model ./mlx_ckpt --data corpus.txt --backend mlx
 ```
 
+### eval history (`--save` / `--compare`)
+
+the same deal as benchmark.py's run history, tuned to the question this
+tool exists for: `--save` appends each eval (model, ppl, bits/token,
+tokens, backend) to `.eval_history.jsonl`, and `--compare` prints them
+grouped by model, oldest to newest, with the ppl delta vs the previous
+entry of the same model. evaluate the base checkpoint once, evaluate
+after CPT with `--save`, and "did training help" is a one-line diff:
+
+```
+python3 evaluate.py --model ./base --data eval.jsonl --save
+python3 evaluate.py --model ./checkpoints/model_cpt_1 --data eval.jsonl --save
+python3 evaluate.py --compare
+```
+
 ## `lr_find.py` — learning-rate range test
 
 the LR that train_cpt.py defaults to is a starting point, not a law. this

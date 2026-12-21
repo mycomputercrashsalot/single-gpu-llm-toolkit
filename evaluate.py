@@ -16,6 +16,77 @@ import math
 import sys
 
 
+
+
+# ── eval history: did training actually help? ────────────────────────────────
+#
+# a perplexity that prints and vanishes makes before/after claims anecdotal.
+# --save appends each eval (model, ppl, bits/token, tokens, backend) to a
+# jsonl; --compare reads it back grouped by model, oldest to newest, with
+# the ppl delta vs the previous entry — the whole point of the tool is
+# answering "did my CPT run help" against the pre-training number.
+
+DEFAULT_EVAL_HISTORY_PATH = ".eval_history.jsonl"
+
+
+def save_eval_history(path: str, model: str, metrics: dict,
+                      data: str) -> int:
+    import datetime
+    from backends import autodetect_backend
+    backend = autodetect_backend()
+    rec = {"ts": datetime.datetime.now().isoformat(timespec="seconds"),
+           "model": model, "data": data,
+           "backend": backend.name, "arch": backend.get_arch_tag(0) or "unknown",
+           **metrics}
+    with open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    return 1
+
+
+def load_eval_history(path: str) -> list:
+    rows = []
+    with open(path) as f:
+        for i, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                print(f"[evaluate] WARNING: skipping malformed history line {i+1}",
+                      file=sys.stderr)
+    return rows
+
+
+def format_eval_compare(path: str, model: str | None) -> str:
+    rows = load_eval_history(path)
+    if model:
+        rows = [r for r in rows if r.get("model") == model]
+    if not rows:
+        return "(no history entries match)"
+    groups: dict = {}
+    for r in rows:
+        groups.setdefault(r.get("model"), []).append(r)
+    lines = []
+    for m, rs in sorted(groups.items(), key=lambda kv: kv[1][0]["ts"]):
+        rs.sort(key=lambda r: r["ts"])
+        lines.append(f"{m}  ({len(rs)} eval{'s' if len(rs) != 1 else ''})")
+        prev = None
+        for r in rs:
+            ppl = r.get("perplexity")
+            delta = ""
+            if ppl is not None and prev:
+                d = (ppl - prev) / prev * 100
+                delta = f"  ({d:+.1f}% ppl vs prev)"
+            lines.append(
+                f"  {r.get('ts', '?')}  {r.get('backend', '-'):>5} "
+                f"ppl={ppl:.2f}  bits/token={r.get('bits_per_token', 0):.3f}"
+                f"  tokens={r.get('tokens', 0)}{delta}")
+            if ppl is not None:
+                prev = ppl
+    return "\n".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", help="Checkpoint directory.")
@@ -59,9 +130,23 @@ def main():
                          "mi300x-80g, ...). Sets dtype/batch defaults; CLI flags override.")
     ap.add_argument("--config", type=str, default=None,
                     help="Path to a TOML/YAML recipe file of overrides.")
+    ap.add_argument("--save", action="store_true", default=False,
+                    help="Append this eval to the history file (--history, "
+                         "default .eval_history.jsonl in the current "
+                         "directory).")
+    ap.add_argument("--compare", action="store_true", default=False,
+                    help="Don't run anything: print the history file grouped "
+                         "by model, oldest to newest, with the ppl delta vs "
+                         "the previous entry.")
+    ap.add_argument("--history", type=str, default=DEFAULT_EVAL_HISTORY_PATH,
+                    help="History file path (default .eval_history.jsonl).")
     ap.add_argument("--selftest", action="store_true", default=False,
                     help="Run built-in self-test (no GPU required).")
     args = ap.parse_args()
+
+    if args.compare:
+        print(format_eval_compare(args.history, args.model))
+        return
 
     if args.selftest:
         _self_test()
@@ -235,6 +320,11 @@ def main():
     mean_loss = total_loss / max(total_tokens, 1)
     ppl = math.exp(mean_loss)
     bits_per_token = mean_loss / math.log(2)
+    metrics = {"mean_loss": mean_loss, "perplexity": ppl,
+               "bits_per_token": bits_per_token, "tokens": total_tokens}
+    if args.save:
+        save_eval_history(args.history, args.model, metrics, args.data)
+        print(f"[evaluate] saved to {args.history}")
     print(f"[evaluate] mean_loss={mean_loss:.4f} perplexity={ppl:.2f} "
           f"bits/token={bits_per_token:.3f} tokens={total_tokens}")
 
@@ -354,6 +444,11 @@ def _run_mlx(args):
     mean_loss = total_nll / total_tokens
     ppl = math.exp(mean_loss)
     bits_per_token = mean_loss / math.log(2)
+    metrics = {"mean_loss": mean_loss, "perplexity": ppl,
+               "bits_per_token": bits_per_token, "tokens": total_tokens}
+    if args.save:
+        save_eval_history(args.history, args.model, metrics, args.data)
+        print(f"[evaluate] saved to {args.history}")
     print(f"[evaluate] mean_loss={mean_loss:.4f} perplexity={ppl:.2f} "
           f"bits/token={bits_per_token:.3f} tokens={total_tokens} "
           f"peak={peak_gb:.1f}GB")
@@ -545,6 +640,43 @@ def _self_test():
             ("token counts differ between paths:", results)
         print(f"  OK (torch ppl={torch_ppl:.3f} vs mlx ppl={mlx_ppl:.3f}, "
               f"tokens={results['torch'][2]} both paths)")
+
+    print("[selftest] evaluate: history save/compare round-trip")
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        hist = os.path.join(td, "hist.jsonl")
+        with open(hist, "w") as f:
+            f.write('{"ts": "2026-12-20T10:00:00", "model": "/base", '
+                    '"data": "/d.jsonl", "backend": "cpu", "arch": "unknown", '
+                    '"mean_loss": 7.1, "perplexity": 1211.0, '
+                    '"bits_per_token": 10.24, "tokens": 512}\n')
+            f.write('{"ts": "2026-12-20T11:00:00", "model": "/after_cpt", '
+                    '"data": "/d.jsonl", "backend": "cpu", "arch": "unknown", '
+                    '"mean_loss": 6.6, "perplexity": 735.0, '
+                    '"bits_per_token": 9.52, "tokens": 512}\n')
+            f.write("garbage line\n")
+        table = format_eval_compare(hist, None)
+        assert "(/after_cpt  (1 eval)" in table or "(1 eval)" in table, table
+        assert "-39.3% ppl vs prev" not in table  # different models, no delta
+        assert "garbage" not in table
+        # same model twice -> the delta appears
+        with open(hist, "a") as f:
+            f.write('{"ts": "2026-12-20T12:00:00", "model": "/base", '
+                    '"data": "/d.jsonl", "backend": "cpu", "arch": "unknown", '
+                    '"mean_loss": 7.0, "perplexity": 1096.6, '
+                    '"bits_per_token": 10.14, "tokens": 512}\n')
+        table = format_eval_compare(hist, "/base")
+        assert "-9.4% ppl vs prev" in table, table
+        # save_eval_history appends with the full schema
+        n = save_eval_history(hist, "/m", {"mean_loss": 1.0,
+                                           "perplexity": 2.718281828,
+                                           "bits_per_token": 1.4427,
+                                           "tokens": 10}, "/d")
+        assert n == 1
+        rows = load_eval_history(hist)
+        assert len(rows) == 4 and rows[-1]["model"] == "/m"
+        assert "ts" in rows[-1] and "backend" in rows[-1]
+        print("  OK (history save/compare round-trip, deltas, malformed skip)")
 
     print("\n[selftest] All checks passed (CPU-only, no GPU required).")
 
